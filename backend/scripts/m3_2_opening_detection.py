@@ -31,6 +31,7 @@ import base64
 import dataclasses
 import json
 import re
+import statistics
 import sys
 from collections import Counter
 from pathlib import Path
@@ -128,6 +129,56 @@ def band_for(bands: List[dict], y: float) -> dict | None:
     return None
 
 
+# ── Scale / dimensions ────────────────────────────────────────────────────────
+def parse_feet(s: Optional[str]) -> Optional[float]:
+    """Architectural dimension string -> feet. '6'-0\"' -> 6.0, '4'-8\"' -> 4.667."""
+    if not s:
+        return None
+    m = re.search(r"(\d+)'\s*-?\s*(\d+)?", s)
+    if m:
+        return round(int(m.group(1)) + (int(m.group(2)) if m.group(2) else 0) / 12, 4)
+    m = re.search(r"(\d+)\s*\"", s)  # inches only
+    return round(int(m.group(1)) / 12, 4) if m else None
+
+
+def load_catalog_dims_ft(result_path: Path) -> Dict[str, tuple]:
+    """tag -> (width_ft, height_ft, kind) from the extracted schedule."""
+    d = json.loads(result_path.read_text())
+    out: Dict[str, tuple] = {}
+    for kind, key in (("window", "extracted_window_rows"), ("door", "extracted_door_rows")):
+        for r in d.get(key, []):
+            if r.get("tag"):
+                out[r["tag"]] = (parse_feet(r.get("width")), parse_feet(r.get("height")), kind)
+    return out
+
+
+def scale_paper_in_per_ft(scale_note: str) -> Optional[float]:
+    """'3/32\" = 1'-0\"' -> 0.09375 paper-inches per foot; None if unparseable."""
+    if not scale_note:
+        return None
+    m = re.search(r"(\d+)\s*/\s*(\d+)\s*\"?\s*=\s*1'", scale_note)
+    if m:
+        return int(m.group(1)) / int(m.group(2))
+    m = re.search(r"(\d*\.?\d+)\s*\"?\s*=\s*1'", scale_note)
+    return float(m.group(1)) if m else None
+
+
+def calibrate_px_per_ft(openings, dims_ft, W, H):
+    """px/ft from CLEAN (non-occluded) tagged openings with known schedule dims."""
+    xs, ys = [], []
+    for o in openings:
+        d = dims_ft.get(o.get("visible_tag") or "")
+        if not d or o.get("needs_review"):
+            continue
+        wft, hft, _ = d
+        if wft:
+            xs.append((o["bbox"][2] - o["bbox"][0]) * W / wft)
+        if hft:
+            ys.append((o["bbox"][3] - o["bbox"][1]) * H / hft)
+    return (statistics.median(xs) if xs else None,
+            statistics.median(ys) if ys else None, len(xs), len(ys))
+
+
 # ── Overlay ──────────────────────────────────────────────────────────────────
 def _font(size: int):
     try:
@@ -158,18 +209,19 @@ def draw_overlay(crop_png: Path, out_png: Path, detections: List[dict]) -> None:
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
-def main() -> None:
+def main(argv=None) -> dict:
     ap = argparse.ArgumentParser(description="M3.2 opening detection prototype")
     ap.add_argument("--session", default=DEFAULT_SESSION)
     ap.add_argument("--page", type=int, default=10)
     ap.add_argument("--direction", default="west")
     ap.add_argument("--model", default="gpt-6.1-terra")
     ap.add_argument("--effort", default="high")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
     crop_png = debug_dir / f"elevation_page_{args.page:03d}_{args.direction}.png"
     m31_path = debug_dir / f"m3_1_{args.direction}_result.json"
+    result_path = debug_dir / "extraction_result.json"
     for p in (crop_png, m31_path):
         if not p.exists():
             raise SystemExit(f"Missing input: {p} (run m3_1_elevation.py first)")
@@ -179,6 +231,8 @@ def main() -> None:
     open_bands = [b for b in bands if b.get("has_openings")]
     det_tags = m31.get("deterministic_tags", [])
     scale = m31.get("scale", "")
+    discovered_new_tags = m31.get("discovered_new_tags", [])
+    dims_ft = load_catalog_dims_ft(result_path) if result_path.exists() else {}
 
     im = Image.open(crop_png).convert("RGB")
     W, H = im.size
@@ -255,6 +309,38 @@ def main() -> None:
         else:
             missed_tags.append({"tag": t["tag"], "pos": [t["x"], t["y"]]})
 
+    # ── Scale calibration + new-tag size estimation ───────────────────────────
+    # Calibrate px/ft from clean, known-dimension tagged openings (primary), and
+    # cross-check against the scale note's paper-inches-per-foot.
+    pxft_x, pxft_y, n_x, n_y = calibrate_px_per_ft(kept, dims_ft, W, H)
+    paper_in_ft = scale_paper_in_per_ft(scale)
+    eff_dpi = round(pxft_x / paper_in_ft, 1) if (pxft_x and paper_in_ft) else None
+
+    # Estimate real size of each NEW tag (not in schedule) from its clean instances.
+    discovered_elements = []
+    for tag in discovered_new_tags:
+        inst = [d for d in kept if d.get("visible_tag") == tag]
+        clean = [d for d in inst if not d["needs_review"]] or inst
+        ws = [(d["bbox"][2] - d["bbox"][0]) * W / pxft_x for d in clean] if pxft_x else []
+        hs = [(d["bbox"][3] - d["bbox"][1]) * H / pxft_y for d in clean] if pxft_y else []
+        cats = Counter(d["object_category"] for d in inst)
+        discovered_elements.append({
+            "tag": tag,
+            "kind": cats.most_common(1)[0][0] if cats else "unknown",
+            "in_schedule": False,
+            "width_est_ft": round(statistics.median(ws), 2) if ws else None,
+            "height_est_ft": round(statistics.median(hs), 2) if hs else None,
+            "instances_total": len(inst),
+            "clean_instances_used": len(clean),
+            "source": "estimated_from_elevation",
+            "confidence": round(min(1.0, len(clean) / 5), 2),
+        })
+    if discovered_elements:
+        for e in discovered_elements:
+            print(f"[m3.2] NEW ELEMENT {e['tag']} ({e['kind']}): est "
+                  f"{e['width_est_ft']}ft x {e['height_est_ft']}ft "
+                  f"from {e['clean_instances_used']} instance(s) -- NOT in schedule")
+
     # ── Per-floor summary ──────────────────────────────────────────────────────
     per_floor: Dict[str, Dict] = {}
     for d in kept:
@@ -277,8 +363,18 @@ def main() -> None:
         "m31_tags_total": len(det_tags),
         "m31_tags_matched_to_an_opening": assigned_tag_centers,
         "m31_tags_without_opening": missed_tags,
+        "calibration": {
+            "px_per_ft_x": round(pxft_x, 3) if pxft_x else None,
+            "px_per_ft_y": round(pxft_y, 3) if pxft_y else None,
+            "clean_calib_instances": {"width": n_x, "height": n_y},
+            "scale_note": scale,
+            "scale_paper_in_per_ft": paper_in_ft,
+            "effective_dpi_crosscheck": eff_dpi,
+        },
+        "discovered_elements": discovered_elements,
         "openings": kept,
         "llm_cost_usd": totals["cost_usd"],
+        "llm_time_s": totals.get("duration_s", 0.0),
         "llm_tokens": {k: totals[k] for k in
                        ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")},
     }
@@ -301,6 +397,7 @@ def main() -> None:
               f"review={s['needs_review']}")
     print(f"[written] {out_json}")
     print(f"[written] {out_png}")
+    return out
 
 
 def _png_uri(img: Image.Image) -> str:

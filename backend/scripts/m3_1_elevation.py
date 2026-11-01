@@ -257,14 +257,14 @@ def per_floor_counts(floors: List[FloorBand], tags, by_center=True) -> Dict[str,
     return {k: dict(v) for k, v in out.items()}
 
 
-def main() -> None:
+def main(argv=None) -> dict:
     ap = argparse.ArgumentParser(description="M3.1 elevation floor + visible-tag prototype")
     ap.add_argument("--session", default=DEFAULT_SESSION)
     ap.add_argument("--page", type=int, default=10, help="1-based PDF page number")
     ap.add_argument("--direction", default="west")
     ap.add_argument("--model", default="gpt-6.1-terra")
     ap.add_argument("--effort", default="medium")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
     pdf_path = PROJECT_ROOT / "storage" / "uploads" / args.session / "TEST PDF.pdf"
@@ -286,8 +286,17 @@ def main() -> None:
         if pg.get("page_number") == args.page:
             scale = pg.get("scale", "")
 
+    # Early new-tag detection: any visible tag not in the schedule catalog is
+    # flagged NOW (deterministic, no LLM) so later stages know before spending
+    # time on it.
+    known_tags = set(catalog["window_tags"]) | set(catalog["door_tags"])
+    discovered_new_tags = sorted({t["tag"] for t in tags} - known_tags)
+
     print(f"[deterministic] {len(tags)} visible tags {dict(Counter(t['tag'] for t in tags))}, "
           f"{len(floors)} floor labels, {len(elevs)} elevation values")
+    if discovered_new_tags:
+        print(f"[m3.1] ** NEW TAG(S) NOT IN SCHEDULE: {discovered_new_tags} "
+              f"-- flagged for sizing/registration downstream **")
 
     # ── LLM call (reuses the instrumented client → cost tracked) ──────────────
     config = dataclasses.replace(PDFExtractionConfig.from_settings(), llm_model=args.model)
@@ -311,6 +320,7 @@ def main() -> None:
         "reasoning_effort": args.effort,
         "scale": scale,
         "catalog": catalog,
+        "discovered_new_tags": discovered_new_tags,
         "model_floors": [f.model_dump() for f in resp.floors],
         "floor_heights_above_first_floor_ft": {
             f.name: f.height_above_first_floor_ft for f in resp.floors
@@ -324,6 +334,7 @@ def main() -> None:
         "per_floor_counts_model": per_floor_counts(resp.floors, resp.tags, by_center=False),
         "model_notes": resp.notes,
         "llm_cost_usd": totals["cost_usd"],
+        "llm_time_s": totals.get("duration_s", 0.0),
         "llm_tokens": {k: totals[k] for k in
                        ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")},
     }
@@ -350,6 +361,7 @@ def main() -> None:
         print(f"   {fname:16} {counts}")
     print(f"[written] {out_json}")
     print(f"[written] {out_png}")
+    return out
 
 
 def _floor_to_floor(floors: List[FloorBand]) -> Dict[str, float]:

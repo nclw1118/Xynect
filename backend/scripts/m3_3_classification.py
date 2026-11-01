@@ -189,14 +189,14 @@ def draw_output_overlay(crop_png: Path, out_png: Path, openings: List[dict]) -> 
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
-def main() -> None:
+def main(argv=None) -> dict:
     ap = argparse.ArgumentParser(description="M3.3 elevation-first classification prototype")
     ap.add_argument("--session", default=DEFAULT_SESSION)
     ap.add_argument("--page", type=int, default=10)
     ap.add_argument("--direction", default="west")
     ap.add_argument("--model", default="gpt-6.1-terra")
     ap.add_argument("--effort", default="medium")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
     crop_png = debug_dir / f"elevation_page_{args.page:03d}_{args.direction}.png"
@@ -288,6 +288,7 @@ def main() -> None:
         "unresolved_instance_ids": unresolved,
         "openings": classified,
         "llm_cost_usd": totals["cost_usd"],
+        "llm_time_s": totals.get("duration_s", 0.0),
         "llm_tokens": {k: totals[k] for k in
                        ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")},
     }
@@ -305,6 +306,7 @@ def main() -> None:
         print(f"[m3.3] unresolved ({len(unresolved)}): {unresolved}")
     print(f"[written] {out_json}")
     print(f"[written] {out_png}")
+    return out
 
 
 if __name__ == "__main__":
