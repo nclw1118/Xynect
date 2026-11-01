@@ -7,6 +7,7 @@ No hard-coded credentials.
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Dict, List
 
 from langchain_core.messages import HumanMessage
@@ -104,7 +105,9 @@ class LangChainLLMClient:
                     "detail": "high",
                 },
             })
+        _t0 = time.perf_counter()
         result = structured_llm.invoke([HumanMessage(content=content)])
+        _elapsed = time.perf_counter() - _t0
 
         # structured_llm was built with include_raw=True, so result is a dict:
         # {"raw": AIMessage, "parsed": <schema>, "parsing_error": ...}.
@@ -116,6 +119,7 @@ class LangChainLLMClient:
                 reasoning_effort=self._reasoning_effort,
                 usage_metadata=getattr(raw, "usage_metadata", None),
                 label=label,
+                duration_s=_elapsed,
             )
 
         if result.get("parsing_error"):

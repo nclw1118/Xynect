@@ -80,6 +80,7 @@ class CallRecord:
     cost_usd: Optional[float]
     pricing_configured: bool
     pricing_verified: bool
+    duration_s: float = 0.0
 
     @property
     def uncached_input_tokens(self) -> int:
@@ -104,6 +105,7 @@ class CostTracker:
         reasoning_effort: Optional[str],
         usage_metadata: Optional[Dict[str, Any]],
         label: Optional[str] = None,
+        duration_s: float = 0.0,
     ) -> None:
         """Record one LLM call from a LangChain usage_metadata dict.
 
@@ -141,6 +143,7 @@ class CostTracker:
                 cost_usd=cost,
                 pricing_configured=pricing is not None,
                 pricing_verified=bool(pricing and pricing.verified),
+                duration_s=round(duration_s, 4),
             )
         )
 
@@ -157,6 +160,7 @@ class CostTracker:
                     "cached_input_tokens": 0,
                     "output_tokens": 0,
                     "reasoning_tokens": 0,
+                    "duration_s": 0.0,
                     "cost_usd": 0.0,
                     "cost_complete": True,
                 },
@@ -166,6 +170,7 @@ class CostTracker:
             s["cached_input_tokens"] += c.cached_input_tokens
             s["output_tokens"] += c.output_tokens
             s["reasoning_tokens"] += c.reasoning_tokens
+            s["duration_s"] = round(s["duration_s"] + c.duration_s, 4)
             if c.cost_usd is None:
                 s["cost_complete"] = False
             else:
@@ -181,12 +186,14 @@ class CostTracker:
             "cached_input_tokens": 0,
             "output_tokens": 0,
             "reasoning_tokens": 0,
+            "duration_s": 0.0,
         }
         for s in stages.values():
             for k in totals:
                 totals[k] += s[k]
             total_cost = round(total_cost + s["cost_usd"], 6)
             cost_complete = cost_complete and s["cost_complete"]
+        totals["duration_s"] = round(totals["duration_s"], 4)
         totals["cost_usd"] = total_cost
         totals["cost_complete"] = cost_complete
         return totals
