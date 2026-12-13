@@ -33,6 +33,7 @@ import base64
 import dataclasses
 import io
 import json
+import statistics
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -56,6 +57,7 @@ DEFAULT_SESSION = "329c4b8d-98a5-4635-9c89-d79865900fa8"
 DUP_IOU = 0.6          # overlap above which two boxes are the same physical assembly
 COLUMN_GAP = 0.035     # x-gap (normalized) separating distinct vertical columns
 COVERAGE_FOR_EXPECTED = 0.6  # a column present on >= this fraction of floors is "expected" on all
+SIZE_MISMATCH_TOL = 0.25  # drawn-vs-schedule size deviation that flags an opening for review
 
 
 # ── Geometry ─────────────────────────────────────────────────────────────────
@@ -180,7 +182,12 @@ def draw_truescale_overlay(crop_png: Path, out_png: Path, instances: List[dict],
         if info and info["width_ft"] and info["height_ft"] and pxft_x and pxft_y:
             hw = (info["width_ft"] * pxft_x) / W / 2
             th = (info["height_ft"] * pxft_y) / H  # full true height (normalized)
-            color = (30, 120, 220) if info["source"] == "schedule" else (220, 110, 0)
+            if info["source"] != "schedule":
+                color = (220, 110, 0)       # estimated (new tag, e.g. G2)
+            elif o.get("size_review"):
+                color = (200, 40, 40)       # known tag, but drawn size disagrees -> review
+            else:
+                color = (30, 120, 220)      # schedule size, consistent
             label = f"{t} {info['width_ft']}x{info['height_ft']}"
             # doors stand on the threshold (detected bottom); windows hang from the
             # head (detected top) — the lintel line shared across the floor.
@@ -211,12 +218,20 @@ def main(argv=None) -> dict:
     ap.add_argument("--effort", default="high")
     ap.add_argument("--no-reinspect", action="store_true",
                     help="skip LLM escalation even if anomalies are found")
+    ap.add_argument("--outdir", default=None,
+                    help="where to read/write stage artifacts (default: the session debug dir)")
     args = ap.parse_args(argv)
 
     debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
+    out_dir = Path(args.outdir) if args.outdir else debug_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
     crop_png = debug_dir / f"elevation_page_{args.page:03d}_{args.direction}.png"
-    m33_path = debug_dir / f"m3_3_{args.direction}_result.json"
-    m32_path = debug_dir / f"m3_2_{args.direction}_result.json"
+    m33_path = out_dir / f"m3_3_{args.direction}_result.json"
+    if not m33_path.exists():
+        m33_path = debug_dir / f"m3_3_{args.direction}_result.json"
+    m32_path = out_dir / f"m3_2_{args.direction}_result.json"
+    if not m32_path.exists():
+        m32_path = debug_dir / f"m3_2_{args.direction}_result.json"
     result_path = debug_dir / "extraction_result.json"
     for p in (crop_png, m33_path):
         if not p.exists():
@@ -359,6 +374,78 @@ def main(argv=None) -> dict:
         if o["classification_method"] in ("unknown", "ambiguous") or o["assigned_type"] is None:
             o["verification_status"] = "unresolved"
 
+    # ── 5b. Size cross-check: counted, but the DRAWN opening disagrees in size.
+    # Two flavors, separated so a systematic schedule error doesn't bury real
+    # outliers:
+    #   • TYPE-level systematic — a whole tag drawn consistently off-schedule (e.g.
+    #     W2 scheduled 6x7 but drawn ~4x7 on every instance) -> ONE flag for the type.
+    #   • INSTANCE-level outlier — one opening that differs from its OWN type's norm
+    #     (e.g. a short top-floor window among full-height peers) -> per-instance flag.
+    # Everything stays COUNTED; flags are for later UI review, no LLM escalation.
+    # Estimated new-tag sizes are skipped (derived from the drawing, so they match).
+    with Image.open(crop_png) as _im:
+        W_img, H_img = _im.size
+
+    def _drawn_ft(o):
+        return ((o["bbox"][2] - o["bbox"][0]) * W_img / pxft_x,
+                (o["bbox"][3] - o["bbox"][1]) * H_img / pxft_y)
+
+    size_flagged: List[dict] = []       # per-instance outliers
+    type_size_flags: List[dict] = []    # systematic per-type mismatches
+    for o in live:
+        o["size_review"] = False
+
+    by_type: Dict[str, List[dict]] = defaultdict(list)
+    if pxft_x and pxft_y:
+        for o in live:
+            info = true_dims.get(o.get("assigned_type"))
+            if (info and info.get("source") == "schedule" and info.get("width_ft")
+                    and info.get("height_ft") and o["verification_status"] != "unresolved"):
+                by_type[o["assigned_type"]].append(o)
+
+    for t, group in by_type.items():
+        ew, eh = true_dims[t]["width_ft"], true_dims[t]["height_ft"]
+        dims = [_drawn_ft(o) for o in group]
+        if len(group) >= 3:
+            # enough peers to define the type's own drawn norm (robust median)
+            ref_w = statistics.median(d[0] for d in dims)
+            ref_h = statistics.median(d[1] for d in dims)
+            sys_w = abs(ref_w - ew) / ew >= SIZE_MISMATCH_TOL
+            sys_h = abs(ref_h - eh) / eh >= SIZE_MISMATCH_TOL
+            if sys_w or sys_h:
+                type_size_flags.append({
+                    "tag": t, "instances": len(group),
+                    "drawn_median_ft": [round(ref_w, 2), round(ref_h, 2)],
+                    "schedule_ft": [ew, eh],
+                    "dimension": "both" if sys_w and sys_h else ("width" if sys_w else "height")})
+            ref_label = f"{t} norm ~{ref_w:.1f}x{ref_h:.1f}"
+        else:
+            # too few peers to trust a norm -> compare each directly to the schedule
+            ref_w, ref_h = ew, eh
+            ref_label = f"schedule {ew}x{eh}"
+        for o, (dw, dh) in zip(group, dims):
+            dev = max(abs(dw - ref_w) / ref_w if ref_w else 0.0,
+                      abs(dh - ref_h) / ref_h if ref_h else 0.0)
+            if dev >= SIZE_MISMATCH_TOL:
+                o["size_review"] = True
+                o["issues"].append(f"size outlier: drawn ~{dw:.1f}x{dh:.1f} ft vs {ref_label} ft")
+                size_flagged.append({"instance_id": o["instance_id"], "tag": t, "floor": o["floor"],
+                                     "drawn_ft": [round(dw, 2), round(dh, 2)],
+                                     "compared_to": ref_label, "schedule_ft": [ew, eh],
+                                     "max_deviation": round(dev, 2)})
+
+    for tf in type_size_flags:
+        anomalies.append({"type": "type_size_mismatch", "tag": tf["tag"], "severity": "note",
+                          "detail": f"{tf['tag']} drawn median {tf['drawn_median_ft'][0]}x"
+                                    f"{tf['drawn_median_ft'][1]} vs schedule {tf['schedule_ft'][0]}x"
+                                    f"{tf['schedule_ft'][1]} ft across {tf['instances']} instances "
+                                    f"({tf['dimension']})"})
+    for s in size_flagged:
+        anomalies.append({"type": "size_outlier", "instance_id": s["instance_id"],
+                          "floor": s["floor"], "severity": "note",
+                          "detail": f"{s['tag']} drawn ~{s['drawn_ft'][0]}x{s['drawn_ft'][1]} ft "
+                                    f"vs {s['compared_to']} ft (counted, flagged)"})
+
     # ── 6. Deterministic counting (Python) ────────────────────────────────────
     counted = [o for o in live if o["verification_status"] in ("verified", "needs_review")
                and o["assigned_type"]]
@@ -382,6 +469,8 @@ def main(argv=None) -> dict:
         "unresolved_openings": unresolved,
         "counts_by_type": counts_by_type,
         "counts_by_floor_type": {f: dict(v) for f, v in counts_by_floor_type.items()},
+        "type_size_flags": type_size_flags,
+        "size_flagged": size_flagged,
         "anomalies": anomalies,
         "reinspections": reinspections,
         "fast_path": not bool(suspicious),
@@ -393,11 +482,11 @@ def main(argv=None) -> dict:
         "discovered_elements": m32.get("discovered_elements", []),
         "instances": instances,
     }
-    out_json = debug_dir / f"m3_4_{args.direction}_result.json"
+    out_json = out_dir / f"m3_4_{args.direction}_result.json"
     out_json.write_text(json.dumps(out, indent=2))
-    out_png = debug_dir / f"m3_4_{args.direction}_validation.png"
+    out_png = out_dir / f"m3_4_{args.direction}_validation.png"
     draw_validation_overlay(crop_png, out_png, instances)
-    truescale_png = debug_dir / f"m3_4_{args.direction}_truescale.png"
+    truescale_png = out_dir / f"m3_4_{args.direction}_truescale.png"
     draw_truescale_overlay(crop_png, truescale_png, instances, true_dims, pxft_x, pxft_y)
 
     # ── Summary ───────────────────────────────────────────────────────────────
@@ -411,6 +500,17 @@ def main(argv=None) -> dict:
         print(f"   {t:5} = {v['count']}")
     if unresolved:
         print(f"[m3.4] unresolved (kept separate): {unresolved}")
+    if type_size_flags:
+        print(f"[m3.4] TYPE SIZE MISMATCH (systematic, whole tag off-schedule): {len(type_size_flags)}")
+        for tf in type_size_flags:
+            print(f"   {tf['tag']:5} drawn median {tf['drawn_median_ft'][0]}x{tf['drawn_median_ft'][1]} "
+                  f"vs schedule {tf['schedule_ft'][0]}x{tf['schedule_ft'][1]} ft "
+                  f"x{tf['instances']} ({tf['dimension']})")
+    if size_flagged:
+        print(f"[m3.4] SIZE OUTLIERS (counted, instance differs from its type): {len(size_flagged)}")
+        for s in size_flagged:
+            print(f"   {s['instance_id']} {s['tag']} drawn {s['drawn_ft'][0]}x{s['drawn_ft'][1]} "
+                  f"vs {s['compared_to']} ft (dev {s['max_deviation']})")
     for a in anomalies:
         if a["severity"] != "note":
             print(f"   [{a['severity']}] {a['type']} {a.get('detail','')}")

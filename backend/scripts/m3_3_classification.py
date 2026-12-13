@@ -196,11 +196,17 @@ def main(argv=None) -> dict:
     ap.add_argument("--direction", default="west")
     ap.add_argument("--model", default="gpt-6.1-terra")
     ap.add_argument("--effort", default="medium")
+    ap.add_argument("--outdir", default=None,
+                    help="where to read/write stage artifacts (default: the session debug dir)")
     args = ap.parse_args(argv)
 
     debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
+    out_dir = Path(args.outdir) if args.outdir else debug_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
     crop_png = debug_dir / f"elevation_page_{args.page:03d}_{args.direction}.png"
-    m32_path = debug_dir / f"m3_2_{args.direction}_result.json"
+    m32_path = out_dir / f"m3_2_{args.direction}_result.json"
+    if not m32_path.exists():
+        m32_path = debug_dir / f"m3_2_{args.direction}_result.json"
     result_path = debug_dir / "extraction_result.json"
     for p in (crop_png, m32_path, result_path):
         if not p.exists():
@@ -292,9 +298,9 @@ def main(argv=None) -> dict:
         "llm_tokens": {k: totals[k] for k in
                        ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")},
     }
-    out_json = debug_dir / f"m3_3_{args.direction}_result.json"
+    out_json = out_dir / f"m3_3_{args.direction}_result.json"
     out_json.write_text(json.dumps(out, indent=2))
-    out_png = debug_dir / f"m3_3_{args.direction}_overlay.png"
+    out_png = out_dir / f"m3_3_{args.direction}_overlay.png"
     draw_output_overlay(crop_png, out_png, classified)
 
     # ── Summary ───────────────────────────────────────────────────────────────

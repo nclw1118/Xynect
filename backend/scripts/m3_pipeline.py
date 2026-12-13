@@ -65,7 +65,13 @@ def main() -> None:
     ap.add_argument("--page", type=int, default=10)
     ap.add_argument("--direction", default="east")
     ap.add_argument("--model", default="gpt-6.1-terra")
+    ap.add_argument("--outdir", default=None,
+                    help="where to read/write stage artifacts (default: the session debug dir)")
     args = ap.parse_args()
+
+    out_dir = Path(args.outdir) if args.outdir else (
+        BACKEND_ROOT / "storage" / "extraction_debug" / args.session)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n===== M3 PIPELINE :: {args.direction.upper()} elevation (page {args.page}) "
           f":: model={args.model} =====\n")
@@ -74,7 +80,8 @@ def main() -> None:
     pipeline_t0 = time.perf_counter()
     for idx, (label, fn, effort) in enumerate(STAGES):
         argv = ["--session", args.session, "--page", str(args.page),
-                "--direction", args.direction, "--model", args.model, "--effort", effort]
+                "--direction", args.direction, "--model", args.model, "--effort", effort,
+                "--outdir", str(out_dir)]
         print(f"\n----- {label} (effort={effort}) -----")
         t0 = time.perf_counter()
         out = fn(argv)
@@ -91,8 +98,7 @@ def main() -> None:
     pipeline_wall = time.perf_counter() - pipeline_t0
 
     # final counts come from the M3.4 stage output file
-    m34 = json.loads((BACKEND_ROOT / "storage" / "extraction_debug" / args.session /
-                      f"m3_4_{args.direction}_result.json").read_text())
+    m34 = json.loads((out_dir / f"m3_4_{args.direction}_result.json").read_text())
     final_counts = {t: v["count"] for t, v in m34.get("counts_by_type", {}).items()}
 
     summary = {
@@ -105,8 +111,7 @@ def main() -> None:
         "final_counts": final_counts,
         "stages": rows,
     }
-    out_json = (BACKEND_ROOT / "storage" / "extraction_debug" / args.session /
-                f"m3_pipeline_{args.direction}_summary.json")
+    out_json = out_dir / f"m3_pipeline_{args.direction}_summary.json"
     out_json.write_text(json.dumps(summary, indent=2))
 
     # ── Stage-by-stage table ───────────────────────────────────────────────────

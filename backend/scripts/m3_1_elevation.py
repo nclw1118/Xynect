@@ -264,9 +264,13 @@ def main(argv=None) -> dict:
     ap.add_argument("--direction", default="west")
     ap.add_argument("--model", default="gpt-6.1-terra")
     ap.add_argument("--effort", default="medium")
+    ap.add_argument("--outdir", default=None,
+                    help="where to write stage artifacts (default: the session debug dir)")
     args = ap.parse_args(argv)
 
     debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
+    out_dir = Path(args.outdir) if args.outdir else debug_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = PROJECT_ROOT / "storage" / "uploads" / args.session / "TEST PDF.pdf"
     crop_png = debug_dir / f"elevation_page_{args.page:03d}_{args.direction}.png"
     regions_path = debug_dir / "elevation_regions.json"
@@ -338,14 +342,14 @@ def main(argv=None) -> dict:
         "llm_tokens": {k: totals[k] for k in
                        ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")},
     }
-    out_json = debug_dir / f"m3_1_{args.direction}_result.json"
+    out_json = out_dir / f"m3_1_{args.direction}_result.json"
     out_json.write_text(json.dumps(out, indent=2))
 
     # Overlay: draw model floor bands + deterministic tag boxes colored by band.
     det_tag_objs = [TagDetection(tag=t["tag"], bbox=t["bbox"],
                                  floor=_assign(resp.floors, t["bbox"]), confidence=1.0)
                     for t in tags]
-    out_png = debug_dir / f"m3_1_{args.direction}_overlay.png"
+    out_png = out_dir / f"m3_1_{args.direction}_overlay.png"
     draw_overlay(crop_png, out_png, resp.floors, det_tag_objs)
 
     # ── Summary ───────────────────────────────────────────────────────────────

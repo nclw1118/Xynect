@@ -179,6 +179,70 @@ def calibrate_px_per_ft(openings, dims_ft, W, H):
             statistics.median(ys) if ys else None, len(xs), len(ys))
 
 
+def calibrate_px_per_ft_from_floors(bands, H):
+    """px/ft from floor DATUM spacing: pixel gap between floor bands divided by their
+    known foot difference. Needs no openings at all, so it works on sparse elevations
+    (north/south) where there are too few clean tagged openings to self-calibrate.
+    The scale note alone can't give px/ft (we'd also need the raster DPI); the floor
+    lines carry a known feet-per-pixel that recovers it directly."""
+    pts = []
+    for b in bands:
+        h = b.get("height_above_first_floor_ft")
+        if h is None:
+            continue
+        yc = ((b["y_top"] + b["y_bottom"]) / 2) * H
+        pts.append((h, yc))
+    if len(pts) < 2:
+        return None
+    slopes = []
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            dh = pts[i][0] - pts[j][0]
+            if abs(dh) >= 1e-6:
+                slopes.append((pts[i][1] - pts[j][1]) / dh)
+    return abs(statistics.median(slopes)) if slopes else None
+
+
+def associate_tags_to_openings(openings, det_tags, bands, x_pad=0.012):
+    """Link each deterministic text tag to the opening it labels, returning
+    (n_matched, missed_tags).
+
+    Floor-plan tags sit centered on the opening's column but are often drawn just
+    BELOW (or above) the box — so strict containment drops them (e.g. east 7th-floor
+    short windows whose box ends just above the tag). Instead match by: same floor
+    band + tag-x within the opening's x-span + vertical nearness, then greedily
+    assign closest-in-x first (one tag per opening). A tagged opening is thus counted
+    with its real type instead of falling through to 'untagged' -> unresolved."""
+    for o in openings:
+        o["visible_tag"] = None
+        o["tag_status"] = "untagged"
+    pairs = []
+    for t in det_tags:
+        tx, ty = t["x"], t["y"]
+        tband = band_for(bands, ty)
+        for o in openings:
+            ox0, oy0, ox1, oy1 = o["bbox"]
+            oband = band_for(bands, (oy0 + oy1) / 2)
+            same_band = tband is not None and oband is not None and tband["name"] == oband["name"]
+            x_ok = (ox0 - x_pad) <= tx <= (ox1 + x_pad)
+            bh = (oband["y_bottom"] - oband["y_top"]) if oband else 0.1
+            y_ok = (oy0 - 0.5 * bh) <= ty <= (oy1 + 0.5 * bh)
+            if same_band and x_ok and y_ok:
+                pairs.append((abs(tx - (ox0 + ox1) / 2), t, o))
+    pairs.sort(key=lambda p: p[0])
+    used_t, used_o = set(), set()
+    for _, t, o in pairs:
+        if id(t) in used_t or id(o) in used_o:
+            continue
+        o["visible_tag"] = t["tag"]
+        o["tag_status"] = "explicit"
+        used_t.add(id(t))
+        used_o.add(id(o))
+    missed = [{"tag": t["tag"], "pos": [t["x"], t["y"]]}
+              for t in det_tags if id(t) not in used_t]
+    return len(used_t), missed
+
+
 # ── Overlay ──────────────────────────────────────────────────────────────────
 def _font(size: int):
     try:
@@ -216,11 +280,17 @@ def main(argv=None) -> dict:
     ap.add_argument("--direction", default="west")
     ap.add_argument("--model", default="gpt-6.1-terra")
     ap.add_argument("--effort", default="high")
+    ap.add_argument("--outdir", default=None,
+                    help="where to read/write stage artifacts (default: the session debug dir)")
     args = ap.parse_args(argv)
 
     debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
+    out_dir = Path(args.outdir) if args.outdir else debug_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
     crop_png = debug_dir / f"elevation_page_{args.page:03d}_{args.direction}.png"
-    m31_path = debug_dir / f"m3_1_{args.direction}_result.json"
+    m31_path = out_dir / f"m3_1_{args.direction}_result.json"
+    if not m31_path.exists():
+        m31_path = debug_dir / f"m3_1_{args.direction}_result.json"
     result_path = debug_dir / "extraction_result.json"
     for p in (crop_png, m31_path):
         if not p.exists():
@@ -278,18 +348,14 @@ def main(argv=None) -> dict:
             continue
         kept.append(d)
 
-    # ── Assign floor by center + deterministic tag association ─────────────────
+    # ── Assign floor by center ─────────────────────────────────────────────────
     for d in kept:
         cx, cy = center(d["bbox"])
         band = band_for(bands, cy) or {"name": "UNASSIGNED"}
         d["floor"] = band["name"]
-        tag = None
-        for t in det_tags:
-            if contains(d["bbox"], center(t["bbox"])):
-                tag = t["tag"]
-                break
-        d["visible_tag"] = tag
-        d["tag_status"] = "explicit" if tag else "untagged"
+    # deterministic tag association (column-proximity; tolerates a tag drawn just
+    # below/above the opening box, so short openings keep their tag and get counted)
+    assigned_tag_centers, missed_tags = associate_tags_to_openings(kept, det_tags, bands)
 
     # order top→bottom, left→right and assign instance ids + display numbers
     kept.sort(key=lambda d: (center(d["bbox"])[1], center(d["bbox"])[0]))
@@ -300,19 +366,20 @@ def main(argv=None) -> dict:
         per_floor_idx[fk] += 1
         d["instance_id"] = f"{args.direction}_{fk}_{per_floor_idx[fk]:03d}"
 
-    # ── Tags detected by M3.1 but not inside any opening (possible misses) ─────
-    assigned_tag_centers = 0
-    missed_tags = []
-    for t in det_tags:
-        if any(contains(d["bbox"], center(t["bbox"])) for d in kept):
-            assigned_tag_centers += 1
-        else:
-            missed_tags.append({"tag": t["tag"], "pos": [t["x"], t["y"]]})
-
     # ── Scale calibration + new-tag size estimation ───────────────────────────
-    # Calibrate px/ft from clean, known-dimension tagged openings (primary), and
-    # cross-check against the scale note's paper-inches-per-foot.
-    pxft_x, pxft_y, n_x, n_y = calibrate_px_per_ft(kept, dims_ft, W, H)
+    # PRIMARY = floor-datum spacing: deterministic, drawn from precise datum lines
+    # with known foot heights, and robust even on sparse elevations. The drawing's
+    # scale is isotropic, so one px/ft serves both axes. Opening-based calibration is
+    # only a FALLBACK — it depends on detection box sizes, which are distorted for
+    # occluded/elongated balcony windows (north gave a garbage vertical px/ft that way).
+    pxft_op_x, pxft_op_y, n_x, n_y = calibrate_px_per_ft(kept, dims_ft, W, H)
+    pxft_floor = calibrate_px_per_ft_from_floors(bands, H)
+    if pxft_floor:
+        pxft_x = pxft_y = pxft_floor
+        calib_source = "floor_lines"
+    else:
+        pxft_x, pxft_y = pxft_op_x, pxft_op_y
+        calib_source = "openings" if (n_x or n_y) else None
     paper_in_ft = scale_paper_in_per_ft(scale)
     eff_dpi = round(pxft_x / paper_in_ft, 1) if (pxft_x and paper_in_ft) else None
 
@@ -366,6 +433,10 @@ def main(argv=None) -> dict:
         "calibration": {
             "px_per_ft_x": round(pxft_x, 3) if pxft_x else None,
             "px_per_ft_y": round(pxft_y, 3) if pxft_y else None,
+            "source": calib_source,
+            "px_per_ft_floor_lines": round(pxft_floor, 3) if pxft_floor else None,
+            "px_per_ft_openings_x": round(pxft_op_x, 3) if pxft_op_x else None,
+            "px_per_ft_openings_y": round(pxft_op_y, 3) if pxft_op_y else None,
             "clean_calib_instances": {"width": n_x, "height": n_y},
             "scale_note": scale,
             "scale_paper_in_per_ft": paper_in_ft,
@@ -378,9 +449,9 @@ def main(argv=None) -> dict:
         "llm_tokens": {k: totals[k] for k in
                        ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")},
     }
-    out_json = debug_dir / f"m3_2_{args.direction}_result.json"
+    out_json = out_dir / f"m3_2_{args.direction}_result.json"
     out_json.write_text(json.dumps(out, indent=2))
-    out_png = debug_dir / f"m3_2_{args.direction}_overlay.png"
+    out_png = out_dir / f"m3_2_{args.direction}_overlay.png"
     draw_overlay(crop_png, out_png, kept)
 
     # ── Summary ────────────────────────────────────────────────────────────────
