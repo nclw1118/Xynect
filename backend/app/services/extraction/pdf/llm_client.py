@@ -42,6 +42,8 @@ class LangChainLLMClient:
         reasoning_effort: str | None = None,
         stage: str | None = None,
         cost_tracker: CostTracker | None = None,
+        timeout_s: float | None = None,
+        max_retries: int | None = None,
     ):
         api_key = (config.openai_api_key or "").strip()
         if not api_key:
@@ -59,6 +61,12 @@ class LangChainLLMClient:
         }
         if reasoning_effort:
             llm_kwargs["reasoning_effort"] = reasoning_effort
+        # A per-call timeout makes one stalled request retry instead of holding
+        # the whole run (the OpenAI client otherwise waits up to 10 minutes).
+        if timeout_s:
+            llm_kwargs["timeout"] = timeout_s
+        if max_retries is not None:
+            llm_kwargs["max_retries"] = max_retries
 
         # temperature=0 is only sent when the model supports a custom value AND
         # (for reasoning models) effort is "none". Any higher reasoning effort

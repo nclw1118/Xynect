@@ -58,7 +58,7 @@ class Settings(BaseSettings):
     # temperature for any higher effort (the API rejects it otherwise).
     pdf_project_info_reasoning_effort: str = "none"      # OCR-style field extraction
     pdf_crop_plan_reasoning_effort: str = "medium"       # spatial crop boundaries
-    pdf_schedule_extract_reasoning_effort: str = "high"  # dimension interpretation + cross-check
+    pdf_schedule_extract_reasoning_effort: str = "medium"  # dimension interpretation + cross-check (medium: same accuracy as high on the benchmark PDFs, 1.4-2x faster)
     pdf_elevation_crop_plan_reasoning_effort: str = "medium"  # full-elevation detection
 
     # M3 elevation extraction (floors -> openings -> classification -> counting)
@@ -70,6 +70,14 @@ class Settings(BaseSettings):
     # schedule extraction and elevation crop planning run one call per page
     # in parallel, up to this many at once). 1 restores the sequential flow.
     pdf_llm_max_concurrency: int = 8
+
+    # Per-call timeout (seconds) for the PDF vision pipeline's LLM calls; a call
+    # that times out is retried up to pdf_llm_max_retries times. Short calls
+    # (project info, crop planning, elevation crop planning) normally take
+    # 2-10 s; schedule extraction writes every row of a page, so it gets longer.
+    pdf_llm_short_timeout_s: float = 30.0
+    pdf_llm_extract_timeout_s: float = 120.0
+    pdf_llm_max_retries: int = 2
 
     model_config = SettingsConfigDict(
         env_file=str(_ENV_FILE),

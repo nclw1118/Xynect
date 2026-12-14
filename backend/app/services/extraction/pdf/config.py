@@ -45,6 +45,9 @@ class PDFExtractionConfig:
 
     # Max concurrent LLM calls per extraction (see settings.pdf_llm_max_concurrency)
     llm_max_concurrency: int = 8
+    llm_short_timeout_s: float = 30.0
+    llm_extract_timeout_s: float = 120.0
+    llm_max_retries: int = 2
 
     @classmethod
     def from_settings(cls) -> "PDFExtractionConfig":
@@ -72,4 +75,7 @@ class PDFExtractionConfig:
             elevation_crop_plan_effort=settings.pdf_elevation_crop_plan_reasoning_effort,
             elevation_m3_enabled=settings.pdf_elevation_m3_enabled,
             llm_max_concurrency=settings.pdf_llm_max_concurrency,
+            llm_short_timeout_s=settings.pdf_llm_short_timeout_s,
+            llm_extract_timeout_s=settings.pdf_llm_extract_timeout_s,
+            llm_max_retries=settings.pdf_llm_max_retries,
         )

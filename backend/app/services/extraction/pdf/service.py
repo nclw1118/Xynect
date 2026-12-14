@@ -203,18 +203,22 @@ class PDFExtractionService:
             pi_client = LangChainLLMClient(
                 self.config, reasoning_effort=self.config.project_info_effort,
                 stage="project_info", cost_tracker=cost_tracker,
+                timeout_s=self.config.llm_short_timeout_s, max_retries=self.config.llm_max_retries,
             )
             crop_plan_client = LangChainLLMClient(
                 self.config, reasoning_effort=self.config.crop_plan_effort,
                 stage="crop_planning", cost_tracker=cost_tracker,
+                timeout_s=self.config.llm_short_timeout_s, max_retries=self.config.llm_max_retries,
             )
             schedule_client = LangChainLLMClient(
                 self.config, reasoning_effort=self.config.schedule_extract_effort,
                 stage="schedule_extraction", cost_tracker=cost_tracker,
+                timeout_s=self.config.llm_extract_timeout_s, max_retries=self.config.llm_max_retries,
             )
             elevation_client = LangChainLLMClient(
                 self.config, reasoning_effort=self.config.elevation_crop_plan_effort,
                 stage="elevation_crop_planning", cost_tracker=cost_tracker,
+                timeout_s=self.config.llm_short_timeout_s, max_retries=self.config.llm_max_retries,
             )
             log_debug(
                 "LLM per-stage reasoning effort — "
