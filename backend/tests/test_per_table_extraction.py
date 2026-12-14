@@ -70,3 +70,10 @@ def test_single_crop_keeps_one_call():
     res, llm = _run([_crop(1, "Window schedule")])
     assert len(llm.calls) == 1
     assert "SCOPE" not in llm.calls[0][0]
+
+
+def test_only_the_first_table_call_is_the_catch_all():
+    _, llm = _run([_crop(1, "Window schedule"), _crop(2, "Door schedule")])
+    by_crop = {uris[1]: prompt for prompt, uris in llm.calls}
+    assert "CATCH-ALL" in by_crop["crop1"]
+    assert "CATCH-ALL" not in by_crop["crop2"]

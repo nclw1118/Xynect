@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     pdf_crop_dpi: int = 150
     pdf_overlay_dpi: int = 120
     pdf_crop_expand_ratio: float = 0.05
-    pdf_max_crop_regions_per_page: int = 3
+    pdf_max_crop_regions_per_page: int = 6  # one crop per schedule table; a sheet can carry 4+ tables
     pdf_min_crop_area_ratio: float = 0.01
     pdf_max_crop_area_ratio: float = 0.90
     pdf_strong_title_threshold: float = 85.0

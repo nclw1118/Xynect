@@ -34,6 +34,7 @@ def build_extraction_prompt(
     crop_renders: List[CropRender],
     scope: CropRender | None = None,
     all_crop_labels: List[str] | None = None,
+    catch_all: bool = False,
 ) -> str:
     native_text = page_analysis.text or ""
     max_native_chars = 60000
@@ -80,7 +81,12 @@ def build_extraction_prompt(
             "- The other table(s) on this page are being extracted in separate calls"
             + (f" ({'; '.join(others)})" if others else "")
             + ". Do NOT include their rows, even though they are visible on the full page.\n"
-            "- You may still use the full page and the native text to cross-check this table's values against the drawings."
+            + (
+                "- EXCEPTION, CATCH-ALL: if the full page shows another window/door schedule table that is "
+                "NOT one of the tables listed above (it was not given a crop), extract its rows here too.\n"
+                if catch_all else ""
+            )
+            + "- You may still use the full page and the native text to cross-check this table's values against the drawings."
         )
     elif crop_renders:
         image_instructions = (
@@ -290,8 +296,11 @@ class PDFScheduleExtractor:
         )
 
         def one(crop: CropRender) -> ExtractionPageResponse:
+            # The first call also picks up any table the crop planner left without
+            # a crop (more tables than crops), so no table is silently dropped.
             prompt = build_extraction_prompt(
-                page_analysis, crop_plan, [crop], scope=crop, all_crop_labels=labels
+                page_analysis, crop_plan, [crop], scope=crop, all_crop_labels=labels,
+                catch_all=crop is page_crops[0],
             )
             compact: CompactExtractionPageResponse = self.llm.invoke_multimodal(
                 structured_llm=structured_llm,
