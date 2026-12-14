@@ -32,11 +32,12 @@ def build_extraction_prompt(
     page_analysis: PageAnalysis,
     crop_plan: CropPlanDebug | None,
     crop_renders: List[CropRender],
-    scope: CropRender | None = None,
-    all_crop_labels: List[str] | None = None,
-    catch_all: bool = False,
+    per_table: bool = False,
 ) -> str:
-    native_text = page_analysis.text or ""
+    """The extraction prompt. With per_table=True it is the part shared by all
+    per-table calls on the page (no per-table text, no page text), so OpenAI's
+    prompt cache can reuse it; build_table_scope() gives each call's own end part."""
+    native_text = "(given at the end of this message)" if per_table else (page_analysis.text or "")
     max_native_chars = 60000
     if len(native_text) > max_native_chars:
         native_text = native_text[:max_native_chars] + "\n\n[TRUNCATED: native text exceeded cap]"
@@ -70,23 +71,11 @@ def build_extraction_prompt(
         for c in crop_renders
     ]
 
-    if scope is not None:
-        others = [lbl for lbl in (all_crop_labels or []) if lbl != scope.label]
+    if per_table:
         image_instructions = (
-            "Image order:\n"
-            "1. The first image is the full page for context.\n"
-            f"2. The second image is a zoomed crop of ONE table on this page: \"{scope.label}\".\n\n"
-            "SCOPE — THIS CALL READS ONE TABLE ONLY:\n"
-            f"- Extract ONLY the rows of the table in the crop image (\"{scope.label}\").\n"
-            "- The other table(s) on this page are being extracted in separate calls"
-            + (f" ({'; '.join(others)})" if others else "")
-            + ". Do NOT include their rows, even though they are visible on the full page.\n"
-            + (
-                "- EXCEPTION, CATCH-ALL: if the full page shows another window/door schedule table that is "
-                "NOT one of the tables listed above (it was not given a crop), extract its rows here too.\n"
-                if catch_all else ""
-            )
-            + "- You may still use the full page and the native text to cross-check this table's values against the drawings."
+            "This page has several schedule tables; each is read in its own call. The images, the native "
+            "text and the table this call must read are given at the END of this message (after the "
+            "full-page image)."
         )
     elif crop_renders:
         image_instructions = (
@@ -184,6 +173,38 @@ Native text:
 {native_text}
 --- END NATIVE TEXT ---
 """.strip()
+
+
+def build_table_scope(
+    scope: CropRender,
+    all_crop_labels: List[str],
+    page_text: str,
+    catch_all: bool,
+) -> str:
+    """The per-table end of a per-table extraction call: which table to read,
+    and the native text inside that table's crop (the page's text if the crop
+    has none, e.g. a scanned sheet)."""
+    others = [lbl for lbl in all_crop_labels if lbl != scope.label]
+    crop_text = (scope.native_text or "").strip()
+    text = crop_text or (page_text or "")[:60000]
+    return (
+        "Images: the previous image is the full page, low resolution, for context only. "
+        f"The next image is a zoomed crop of ONE table on this page: \"{scope.label}\". "
+        "Read values from the crop.\n\n"
+        "SCOPE — THIS CALL READS ONE TABLE ONLY:\n"
+        f"- Extract ONLY the rows of the table in the crop image (\"{scope.label}\").\n"
+        "- The other table(s) on this page are being extracted in separate calls"
+        + (f" ({'; '.join(others)})" if others else "")
+        + ". Do NOT include their rows, even though they are visible on the full page.\n"
+        + (
+            "- EXCEPTION, CATCH-ALL: if the full page shows another window/door schedule table that is "
+            "NOT one of the tables listed above (it was not given a crop), extract its rows here too.\n"
+            if catch_all else ""
+        )
+        + "- You may still use the full page and this text to cross-check this table's values.\n\n"
+        + ("Native text inside this table's crop" if crop_text else "Native text of the page (the crop has none)")
+        + ":\n--- BEGIN NATIVE TEXT ---\n" + text + "\n--- END NATIVE TEXT ---"
+    )
 
 
 class PDFScheduleExtractor:
@@ -295,17 +316,25 @@ class PDFScheduleExtractor:
             f"one call each in parallel: {labels}"
         )
 
+        # Shared part first (identical for every table on this page, so the prompt
+        # cache can reuse it), then the low-detail full page, then this table's
+        # own part and its crop.
+        shared = build_extraction_prompt(page_analysis, crop_plan, page_crops, per_table=True)
+
         def one(crop: CropRender) -> ExtractionPageResponse:
             # The first call also picks up any table the crop planner left without
             # a crop (more tables than crops), so no table is silently dropped.
-            prompt = build_extraction_prompt(
-                page_analysis, crop_plan, [crop], scope=crop, all_crop_labels=labels,
-                catch_all=crop is page_crops[0],
+            scope_text = build_table_scope(
+                crop, labels, page_analysis.text or "", catch_all=crop is page_crops[0]
             )
-            compact: CompactExtractionPageResponse = self.llm.invoke_multimodal(
-                structured_llm=structured_llm,
-                prompt=prompt,
-                image_data_uris=[rendered.data_uri, crop.data_uri],
+            compact: CompactExtractionPageResponse = self.llm.invoke_parts(
+                structured_llm,
+                [
+                    ("text", shared),
+                    ("image", rendered.data_uri, "low"),
+                    ("text", scope_text),
+                    ("image", crop.data_uri, "high"),
+                ],
                 label=f"p{page_analysis.page_number} {crop.label}",
             )
             return expand_compact_response(compact)

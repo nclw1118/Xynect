@@ -68,6 +68,15 @@ class PDFCropRenderer:
                     out_dir=out_dir,
                 )
                 if crop_render:
+                    # Text inside the crop only: a per-table extraction call gets this
+                    # instead of the whole page's text (most of its input tokens).
+                    try:
+                        page = doc[page_analysis.page_index]
+                        crop_render.native_text = page.get_text(
+                            "text", clip=fitz.Rect(*crop_render.pdf_rect_points)
+                        )
+                    except Exception as exc:
+                        log_debug(f"Crop text extraction failed on page {plan.page_number} crop {idx}: {exc}")
                     crop_renders.append(crop_render)
 
         if not crop_renders:

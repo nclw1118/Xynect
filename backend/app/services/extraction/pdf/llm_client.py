@@ -104,15 +104,28 @@ class LangChainLLMClient:
         image_data_uris: List[str],
         label: str | None = None,
     ) -> Any:
-        content: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
-        for uri in image_data_uris:
-            content.append({
-                "type": "image_url",
-                "image_url": {
-                    "url": uri,
-                    "detail": "high",
-                },
-            })
+        parts: List[tuple] = [("text", prompt)] + [("image", uri, "high") for uri in image_data_uris]
+        return self.invoke_parts(structured_llm, parts, label=label)
+
+    def invoke_parts(
+        self,
+        structured_llm: Any,
+        parts: List[tuple],
+        label: str | None = None,
+    ) -> Any:
+        """Like invoke_multimodal, with the message content in a chosen order:
+        parts are ("text", str) or ("image", data_uri, detail) where detail is
+        "high" or "low". Putting the parts shared by several calls first lets
+        OpenAI's prompt cache reuse them."""
+        content: List[Dict[str, Any]] = []
+        for part in parts:
+            if part[0] == "text":
+                content.append({"type": "text", "text": part[1]})
+            else:
+                content.append({
+                    "type": "image_url",
+                    "image_url": {"url": part[1], "detail": part[2] if len(part) > 2 else "high"},
+                })
         _t0 = time.perf_counter()
         result = structured_llm.invoke([HumanMessage(content=content)])
         _elapsed = time.perf_counter() - _t0

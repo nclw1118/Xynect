@@ -58,6 +58,8 @@ class CropRender:
     dpi: int
     confidence: float
     reason: str
+    # Native (PDF text-layer) text inside this crop's rectangle; "" if none.
+    native_text: str = ""
 
 
 @dataclass
