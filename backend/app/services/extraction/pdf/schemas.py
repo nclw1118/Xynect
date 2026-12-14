@@ -100,6 +100,76 @@ class ExtractionPageResponse(BaseModel):
     warnings: List[str]
 
 
+# ── Compact LLM output (rows as arrays) ────────────────────────────────────────
+#
+# The extraction LLM writes each row as an array of strings in a fixed column
+# order instead of an object, so field names are not repeated on every row
+# (they were 41-65% of the output tokens). `expand_compact_response` turns the
+# result back into ExtractionPageResponse, so everything downstream is unchanged.
+# `area` and `material_type` are not asked for: area is recomputed from
+# width/height and material_type is set from the list a row is in.
+
+WINDOW_COLUMNS = (
+    "tag", "width", "height", "quantity", "opening_type", "material",
+    "u_value", "shgc", "vt", "glass_type", "notes", "confidence",
+)
+DOOR_COLUMNS = (
+    "tag", "opening_type", "quantity", "width", "height", "material", "fire_rating",
+    "self_closing", "glass_type", "u_value", "shgc", "vt", "notes", "confidence",
+)
+
+
+class CompactExtractionPageResponse(BaseModel):
+    page_number: int
+    page_classification: ExtractionPageClassification
+    window_rows: List[List[str]] = Field(
+        description="One array per window row, values in this exact order: "
+        + ", ".join(WINDOW_COLUMNS) + ". Use \"\" for an absent value; confidence as a number string, e.g. \"0.9\"."
+    )
+    door_rows: List[List[str]] = Field(
+        description="One array per door row, values in this exact order: "
+        + ", ".join(DOOR_COLUMNS) + ". Use \"\" for an absent value; confidence as a number string, e.g. \"0.9\"."
+    )
+    warnings: List[str]
+
+
+def _row_dict(values: List[str], columns, kind: str, index: int, warnings: List[str]) -> dict:
+    values = [("" if v is None else str(v)) for v in values]
+    if len(values) != len(columns):
+        warnings.append(
+            f"{kind} row {index + 1} has {len(values)} values, expected {len(columns)} "
+            f"({', '.join(columns)}); missing values left empty, extra values dropped."
+        )
+        values = (values + [""] * len(columns))[: len(columns)]
+    row = dict(zip(columns, values))
+    try:
+        row["confidence"] = float(row["confidence"] or 0.0)
+    except ValueError:
+        row["confidence"] = 0.0
+    return row
+
+
+def expand_compact_response(compact: CompactExtractionPageResponse) -> ExtractionPageResponse:
+    """The compact (array-row) response as an ExtractionPageResponse; a row of the
+    wrong length is padded/truncated and noted in warnings."""
+    warnings = list(compact.warnings)
+    windows = []
+    for i, values in enumerate(compact.window_rows):
+        row = _row_dict(values, WINDOW_COLUMNS, "Window", i, warnings)
+        windows.append(ExtractedScheduleRow(material_type="", area="", **row))
+    doors = [
+        ExtractedDoorRow(**_row_dict(values, DOOR_COLUMNS, "Door", i, warnings))
+        for i, values in enumerate(compact.door_rows)
+    ]
+    return ExtractionPageResponse(
+        page_number=compact.page_number,
+        page_classification=compact.page_classification,
+        window_rows=windows,
+        door_rows=doors,
+        warnings=warnings,
+    )
+
+
 class ProjectInfoResponse(BaseModel):
     """Project-level metadata extracted from cover/title/general-info pages.
 

@@ -153,3 +153,39 @@ def test_normalizer_door_rows_present_even_if_no_windows():
     norm = PDFRowNormalizer()
     assert norm.merge_and_normalize([res]) == []
     assert len(norm.merge_and_normalize_doors([res])) == 1
+
+
+# ── Compact (array-row) LLM output ─────────────────────────────────────────────
+
+def _compact(window_rows, door_rows):
+    from app.services.extraction.pdf.schemas import CompactExtractionPageResponse
+
+    return CompactExtractionPageResponse(
+        page_number=3,
+        page_classification={"contains_schedule": True, "schedule_type": "mixed_door_window_schedule",
+                             "confidence": 0.9, "reason": "r"},
+        window_rows=window_rows, door_rows=door_rows, warnings=[],
+    )
+
+
+def test_compact_rows_expand_to_full_rows():
+    from app.services.extraction.pdf.schemas import expand_compact_response
+
+    resp = expand_compact_response(_compact(
+        [["W1", "2'-4\"", "6'-0\"", "", "Casement", "uPVC", "0.26", "0.23", "0.51", "Clear", "", "0.98"]],
+        [["D1", "B", "", "3'-0\"", "7'-0\"", "WD", "N/A", "", "", "", "", "", "from drawing", "0.9"]],
+    ))
+    w, d = resp.window_rows[0], resp.door_rows[0]
+    assert (w.tag, w.width, w.height, w.u_value, w.confidence) == ("W1", "2'-4\"", "6'-0\"", "0.26", 0.98)
+    assert w.area == "" and w.material_type == ""
+    assert (d.tag, d.width, d.fire_rating, d.notes, d.confidence) == ("D1", "3'-0\"", "N/A", "from drawing", 0.9)
+    assert resp.warnings == []
+
+
+def test_compact_row_of_wrong_length_is_padded_and_warned():
+    from app.services.extraction.pdf.schemas import expand_compact_response
+
+    resp = expand_compact_response(_compact([["W2", "4'-0\""]], []))
+    assert resp.window_rows[0].tag == "W2" and resp.window_rows[0].height == ""
+    assert resp.window_rows[0].confidence == 0.0
+    assert any("Window row 1 has 2 values" in w for w in resp.warnings)

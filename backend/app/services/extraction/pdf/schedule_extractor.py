@@ -19,7 +19,13 @@ from app.services.extraction.pdf.models import (
     PageAnalysis,
     RenderedPage,
 )
-from app.services.extraction.pdf.schemas import ExtractionPageResponse
+from app.services.extraction.pdf.schemas import (
+    DOOR_COLUMNS,
+    WINDOW_COLUMNS,
+    CompactExtractionPageResponse,
+    ExtractionPageResponse,
+    expand_compact_response,
+)
 
 
 def build_extraction_prompt(
@@ -110,19 +116,27 @@ Important rules:
 - Use full-page image for context.
 - Do not hallucinate. Extract only values explicitly visible in the native text or images.
 - If a field is absent, return an empty string.
+- NOTES ONLY WHEN SOMETHING IS WRONG: leave notes "" for a row read cleanly from a schedule table. Write a brief note only for a discrepancy (table vs drawing), an ambiguity or conflict you resolved, a hard-to-read value, or a dimension read from the drawing instead of a table (then the note is just "from drawing").
 - Preserve tag labels exactly as shown, such as W1, W-1, W01, D1, D-1, A, B, etc.
 - Prefer actual schedule table values over notes, legends, or general specifications.
 - Elevation and floor-plan pages are usually not schedule pages. Do NOT infer or count window/door QUANTITIES from floor plans, elevations, or details. (Reading width/height dimensions from a drawing IS allowed, but only per the WIDTH/HEIGHT rule below — never quantities.)
 - WIDTH/HEIGHT dimensions — source them in this strict priority order (applies to BOTH windows and doors):
   1. SCHEDULE TABLE FIRST: if a schedule table lists a width and/or height for the tag, use the TABLE value. The table is always the primary, first-priority source.
   2. CROSS-CHECK THE DRAWING: compare each table value against the elevation/detail drawing for that same tag. If the drawing shows a different width or height, STILL keep the TABLE value, and add a brief note in that row's notes field recording the discrepancy (e.g. "Table height 4'-0; drawing shows 3'-10; used table value").
-  3. NO TABLE VALUE: if a dimension is not in any table (or the page has no schedule table at all), read it directly from the drawing — use the opening's dimension lines/annotations and take its overall OUTER width and height. Add a note in that row stating the dimension was read from the drawing, not a table.
+  3. NO TABLE VALUE: if a dimension is not in any table (or the page has no schedule table at all), read it directly from the drawing — use the opening's dimension lines/annotations and take its overall OUTER width and height. Set that row's note to "from drawing" (plus any discrepancy).
   Transcribe width/height verbatim as shown (FT/IN, inches, feet, or architectural notation); preserve the visible representation and do not convert units. Do NOT guess a dimension that is neither tabulated nor explicitly dimensioned on the drawing — return "" for it instead.
 - Quantity may be shown as QTY, COUNT, NO., or repeated tag rows. Extract explicit quantity only. Do not count openings from drawings.
-- Do NOT compute area in this output. Area is recomputed deterministically downstream. (Windows may carry an explicit area string only if the schedule lists one; door rows have no area field at all.)
+- Do NOT output area. Area is recomputed deterministically downstream from width and height.
 - For windows: U-value may also appear as U-factor (map to u_value); SHGC, VT, glass type, frame/material, and opening type should be extracted when explicitly available.
 - For doors: extract fire_rating (e.g. "20 MIN", "45 MIN", "90 MIN", or "" if none), self_closing (e.g. "YES"/"NO" or "" if not stated), material, glass_type, and opening_type when explicitly available. Glazed doors (sliding glass, glass entry, storefront doors) may also list NFRC U-value (a.k.a. U-factor; map to u_value), SHGC, and VT — extract these when explicitly shown, otherwise return "". Non-glazed doors typically have none; do not invent them.
 - Confidence should reflect how certain you are that the row values were read correctly.
+
+OUTPUT FORMAT — rows are arrays, not objects:
+- window_rows: one array per window row, values in exactly this order:
+  [{", ".join(WINDOW_COLUMNS)}]
+- door_rows: one array per door row, values in exactly this order:
+  [{", ".join(DOOR_COLUMNS)}]
+- Every array has exactly that many values; use "" for an absent value. confidence is a number string such as "0.9".
 
 Classification labels:
 - window_schedule
@@ -165,7 +179,7 @@ class PDFScheduleExtractor:
     ) -> List[LLMPageResult]:
         log_section("6. LangChain final extraction")
 
-        structured_llm = self.llm.with_structured_output(ExtractionPageResponse)
+        structured_llm = self.llm.with_structured_output(CompactExtractionPageResponse)
 
         rendered_by_page_index = {rp.page_index: rp for rp in rendered_pages}
         crop_plan_by_page = {cp.page_number: cp for cp in crop_plans}
@@ -203,11 +217,12 @@ class PDFScheduleExtractor:
                 f"full_page=1, crops={len(page_crops)}, model={self.llm.model_name}"
             )
 
-            response: ExtractionPageResponse = self.llm.invoke_multimodal(
+            compact: CompactExtractionPageResponse = self.llm.invoke_multimodal(
                 structured_llm=structured_llm,
                 prompt=prompt,
                 image_data_uris=image_uris,
             )
+            response: ExtractionPageResponse = expand_compact_response(compact)
 
             parsed_rows = [row.model_dump() for row in response.window_rows]
             parsed_door_rows = [row.model_dump() for row in response.door_rows]
