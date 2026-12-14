@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     pdf_schedule_extract_reasoning_effort: str = "high"  # dimension interpretation + cross-check
     pdf_elevation_crop_plan_reasoning_effort: str = "medium"  # full-elevation detection
 
+    # M3 elevation extraction (floors -> openings -> classification -> counting)
+    # on every M2 elevation crop. Off by default: it runs before review_ready and
+    # adds roughly 3-5 min of sequential LLM time and ~$0.05-0.13 per elevation.
+    pdf_elevation_m3_enabled: bool = False
+
     model_config = SettingsConfigDict(
         env_file=str(_ENV_FILE),
         env_file_encoding="utf-8",

@@ -424,6 +424,17 @@ class PDFExtractionService:
 
             debug_writer.write_result(out_dir, artifacts)
 
+            # ── Stage 6c: M3 elevation extraction (opt-in) ────────────────────
+            # Runs after write_result because the stages read the schedule
+            # catalog from extraction_result.json. Never fatal; results stay in
+            # debug artifacts only (no DB/UI yet).
+            # Needs the on-disk crops/JSONs, so it requires save_debug_artifacts.
+            if self.config.elevation_m3_enabled and self.config.save_debug_artifacts:
+                m3_payload = self._run_elevation_m3(
+                    session_id, doc, elevation_payload, out_dir, cost_tracker
+                )
+                debug_writer.write_elevation_m3(out_dir, m3_payload)
+
             # Dedicated fast-routing debug artifact.
             if routing is not None:
                 routing_payload = routing.to_debug_dict()
@@ -539,6 +550,30 @@ class PDFExtractionService:
         return analyses
 
     # ── Passive elevation branch (M2) ───────────────────────────────────────────
+
+    def _run_elevation_m3(
+        self, session_id: str, doc, elevation_payload: Dict, out_dir, cost_tracker
+    ) -> Dict:
+        """M3 on every valid M2 region. Never raises; failures become warnings."""
+        try:
+            from app.services.extraction.pdf.elevation_m3.pipeline import run_elevation_m3
+
+            return run_elevation_m3(
+                session_id=session_id,
+                doc=doc,
+                elevation_payload=elevation_payload,
+                debug_dir=out_dir,
+                model=self.config.llm_model,
+                cost_tracker=cost_tracker,
+            )
+        except Exception as exc:  # import/setup failure; per-region errors handled inside
+            log_debug(f"[m3] elevation M3 skipped: {type(exc).__name__}: {exc}")
+            return {
+                "enabled": True,
+                "regions": [],
+                "total_counts_by_type": {},
+                "warnings": [f"Elevation M3 skipped: {exc}"],
+            }
 
     def _run_elevation_branch(
         self,

@@ -42,16 +42,16 @@ from typing import Dict, List, Optional
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-BACKEND_ROOT = SCRIPT_DIR.parent
-PROJECT_ROOT = BACKEND_ROOT.parent
-sys.path.insert(0, str(BACKEND_ROOT))
-sys.path.insert(0, str(SCRIPT_DIR))
+BACKEND_ROOT = Path(__file__).resolve().parents[5]  # .../Xynect/backend
+PROJECT_ROOT = BACKEND_ROOT.parent                    # .../Xynect
 
 from app.services.extraction.pdf.config import PDFExtractionConfig  # noqa: E402
 from app.services.extraction.pdf.cost_tracker import CostTracker  # noqa: E402
 from app.services.extraction.pdf.llm_client import LangChainLLMClient  # noqa: E402
-from m3_2_opening_detection import load_catalog_dims_ft  # noqa: E402  (shared dim parsing)
+from app.services.extraction.pdf.elevation_m3._common import stage_tracker  # noqa: E402
+from app.services.extraction.pdf.elevation_m3.m3_2_opening_detection import (  # noqa: E402
+    load_catalog_dims_ft,  # shared dim parsing
+)
 
 DEFAULT_SESSION = "329c4b8d-98a5-4635-9c89-d79865900fa8"
 DUP_IOU = 0.6          # overlap above which two boxes are the same physical assembly
@@ -209,7 +209,11 @@ def draw_truescale_overlay(crop_png: Path, out_png: Path, instances: List[dict],
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
-def main(argv=None) -> dict:
+def main(argv=None, *, cost_tracker: Optional[CostTracker] = None) -> dict:
+    """CLI entry, also called in-process by elevation_m3.pipeline.
+
+    cost_tracker: optional parent tracker; every LLM call is mirrored into it.
+    """
     ap = argparse.ArgumentParser(description="M3.4 validation + deterministic counting")
     ap.add_argument("--session", default=DEFAULT_SESSION)
     ap.add_argument("--page", type=int, default=10)
@@ -220,9 +224,13 @@ def main(argv=None) -> dict:
                     help="skip LLM escalation even if anomalies are found")
     ap.add_argument("--outdir", default=None,
                     help="where to read/write stage artifacts (default: the session debug dir)")
+    ap.add_argument("--debug-dir", default=None,
+                    help="session debug dir holding M2 crops + extraction_result.json "
+                         "(default: storage/extraction_debug/<session>)")
     args = ap.parse_args(argv)
 
-    debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
+    debug_dir = (Path(args.debug_dir) if args.debug_dir
+                 else BACKEND_ROOT / "storage" / "extraction_debug" / args.session)
     out_dir = Path(args.outdir) if args.outdir else debug_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     crop_png = debug_dir / f"elevation_page_{args.page:03d}_{args.direction}.png"
@@ -337,7 +345,7 @@ def main(argv=None) -> dict:
                   "output_tokens": 0, "reasoning_tokens": 0, "duration_s": 0.0}
     if suspicious and not args.no_reinspect:
         config = dataclasses.replace(PDFExtractionConfig.from_settings(), llm_model=args.model)
-        cost = CostTracker(session_id=args.session, model=args.model)
+        cost = stage_tracker(args.session, args.model, cost_tracker)
         client = LangChainLLMClient(config, reasoning_effort=args.effort,
                                     stage="m3_4_reinspection", cost_tracker=cost)
         structured = client.with_structured_output(Reinspection)

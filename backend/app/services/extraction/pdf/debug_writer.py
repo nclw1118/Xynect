@@ -50,6 +50,19 @@ class PDFExtractionDebugWriter:
             log_debug(f"Could not write fast_page_routing.json: {exc}")
             return None
 
+    def write_elevation_m3(self, out_dir: Path, payload: dict) -> Path | None:
+        """Write the elevation_m3.json summary (per-region M3 counts/flags/cost)."""
+        if not self.config.save_debug_artifacts:
+            return None
+        try:
+            path = out_dir / "elevation_m3.json"
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            log_debug(f"Saved elevation M3 summary JSON: {path}")
+            return path
+        except Exception as exc:
+            log_debug(f"Could not write elevation_m3.json: {exc}")
+            return None
+
     def write_elevation_regions(self, out_dir: Path, payload: dict) -> Path | None:
         """Write the elevation_regions.json debug artifact (M2)."""
         if not self.config.save_debug_artifacts:

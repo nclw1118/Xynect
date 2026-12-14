@@ -40,6 +40,9 @@ class PDFExtractionConfig:
     schedule_extract_effort: str
     elevation_crop_plan_effort: str
 
+    # M3 elevation extraction (opt-in; see settings.pdf_elevation_m3_enabled)
+    elevation_m3_enabled: bool = False
+
     @classmethod
     def from_settings(cls) -> "PDFExtractionConfig":
         from app.core.config import settings
@@ -64,4 +67,5 @@ class PDFExtractionConfig:
             crop_plan_effort=settings.pdf_crop_plan_reasoning_effort,
             schedule_extract_effort=settings.pdf_schedule_extract_reasoning_effort,
             elevation_crop_plan_effort=settings.pdf_elevation_crop_plan_reasoning_effort,
+            elevation_m3_enabled=settings.pdf_elevation_m3_enabled,
         )

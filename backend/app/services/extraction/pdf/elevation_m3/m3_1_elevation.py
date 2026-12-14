@@ -39,14 +39,13 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field
 
 # ── Paths ────────────────────────────────────────────────────────────────────
-SCRIPT_DIR = Path(__file__).resolve().parent
-BACKEND_ROOT = SCRIPT_DIR.parent          # .../Xynect/backend
-PROJECT_ROOT = BACKEND_ROOT.parent        # .../Xynect
-sys.path.insert(0, str(BACKEND_ROOT))     # make `app` importable when run from anywhere
+BACKEND_ROOT = Path(__file__).resolve().parents[5]  # .../Xynect/backend
+PROJECT_ROOT = BACKEND_ROOT.parent                    # .../Xynect
 
 from app.services.extraction.pdf.config import PDFExtractionConfig  # noqa: E402
 from app.services.extraction.pdf.cost_tracker import CostTracker  # noqa: E402
 from app.services.extraction.pdf.llm_client import LangChainLLMClient  # noqa: E402
+from app.services.extraction.pdf.elevation_m3._common import stage_tracker  # noqa: E402
 
 DEFAULT_SESSION = "329c4b8d-98a5-4635-9c89-d79865900fa8"
 TAG_RE = re.compile(r"^(W\d+[A-Z]?|G\d+|D\d+|F\d+|FE\d+|S\d+)$")
@@ -88,18 +87,24 @@ class M31Response(BaseModel):
 # ── Deterministic text extraction ────────────────────────────────────────────
 def load_region_bbox(regions_path: Path, page_number: int, direction: str) -> List[float]:
     data = json.loads(regions_path.read_text())
-    for r in data.get("regions", []):
-        if r.get("page_number") == page_number and r.get("direction") == direction:
-            # The saved crop PNG is rendered from bbox_expanded.
-            return r.get("bbox_expanded") or r.get("bbox_original")
+    regions = [r for r in data.get("regions", []) if r.get("page_number") == page_number]
+    # Prefer the region whose rendered crop matches `direction` exactly (M2 suffixes
+    # duplicates, e.g. elevation_page_010_east_2); fall back to the direction label.
+    by_crop = [r for r in regions
+               if Path(r.get("png_path") or "").stem == f"elevation_page_{page_number:03d}_{direction}"]
+    for r in by_crop or [r for r in regions if r.get("direction") == direction]:
+        # The saved crop PNG is rendered from bbox_expanded.
+        return r.get("bbox_expanded") or r.get("bbox_original")
     raise SystemExit(f"No {direction} region on page {page_number} in {regions_path}")
 
 
 def extract_text_anchors(
-    pdf_path: Path, page_index: int, bbox: List[float]
+    pdf_path: Optional[Path], page_index: int, bbox: List[float], doc=None
 ) -> Tuple[List[dict], List[dict], List[dict]]:
     """Return (tags, floor_labels, elevation_values), positions normalized within crop."""
-    doc = fitz.open(pdf_path)
+    own_doc = doc is None
+    if own_doc:
+        doc = fitz.open(pdf_path)
     page = doc[page_index]
     W, H = page.rect.width, page.rect.height
     cx0, cy0, cx1, cy1 = bbox[0] * W, bbox[1] * H, bbox[2] * W, bbox[3] * H
@@ -122,7 +127,8 @@ def extract_text_anchors(
             floors.append({"label": word, "y": ny})
         elif ELEV_RE.match(word):
             elevs.append({"text": word, "value_ft": _elev_value(word), "x": nx, "y": ny})
-    doc.close()
+    if own_doc:
+        doc.close()
     tags.sort(key=lambda t: (t["y"], t["x"]))
     floors.sort(key=lambda f: f["y"])
     elevs.sort(key=lambda e: e["y"])
@@ -257,7 +263,12 @@ def per_floor_counts(floors: List[FloorBand], tags, by_center=True) -> Dict[str,
     return {k: dict(v) for k, v in out.items()}
 
 
-def main(argv=None) -> dict:
+def main(argv=None, *, cost_tracker: Optional[CostTracker] = None, pdf_doc=None) -> dict:
+    """CLI entry, also called in-process by elevation_m3.pipeline.
+
+    cost_tracker: optional parent tracker; every LLM call is mirrored into it.
+    pdf_doc: optional already-open fitz.Document (service path; skips --pdf).
+    """
     ap = argparse.ArgumentParser(description="M3.1 elevation floor + visible-tag prototype")
     ap.add_argument("--session", default=DEFAULT_SESSION)
     ap.add_argument("--page", type=int, default=10, help="1-based PDF page number")
@@ -266,22 +277,29 @@ def main(argv=None) -> dict:
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--outdir", default=None,
                     help="where to write stage artifacts (default: the session debug dir)")
+    ap.add_argument("--pdf", default=None, help="source PDF (ignored when pdf_doc is given)")
+    ap.add_argument("--debug-dir", default=None,
+                    help="session debug dir holding M2 crops + extraction_result.json "
+                         "(default: storage/extraction_debug/<session>)")
     args = ap.parse_args(argv)
 
-    debug_dir = BACKEND_ROOT / "storage" / "extraction_debug" / args.session
+    debug_dir = (Path(args.debug_dir) if args.debug_dir
+                 else BACKEND_ROOT / "storage" / "extraction_debug" / args.session)
     out_dir = Path(args.outdir) if args.outdir else debug_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = PROJECT_ROOT / "storage" / "uploads" / args.session / "TEST PDF.pdf"
+    pdf_path = (Path(args.pdf) if args.pdf
+                else PROJECT_ROOT / "storage" / "uploads" / args.session / "TEST PDF.pdf")
     crop_png = debug_dir / f"elevation_page_{args.page:03d}_{args.direction}.png"
     regions_path = debug_dir / "elevation_regions.json"
     result_path = debug_dir / "extraction_result.json"
-    for p in (pdf_path, crop_png, regions_path, result_path):
+    for p in ((crop_png, regions_path, result_path) if pdf_doc is not None
+              else (pdf_path, crop_png, regions_path, result_path)):
         if not p.exists():
             raise SystemExit(f"Missing input: {p}")
 
     page_index = args.page - 1
     bbox = load_region_bbox(regions_path, args.page, args.direction)
-    tags, floors, elevs = extract_text_anchors(pdf_path, page_index, bbox)
+    tags, floors, elevs = extract_text_anchors(pdf_path, page_index, bbox, doc=pdf_doc)
     catalog = load_catalog(result_path)
 
     # scale from regions.json (per-page)
@@ -304,7 +322,7 @@ def main(argv=None) -> dict:
 
     # ── LLM call (reuses the instrumented client → cost tracked) ──────────────
     config = dataclasses.replace(PDFExtractionConfig.from_settings(), llm_model=args.model)
-    cost = CostTracker(session_id=args.session, model=args.model)
+    cost = stage_tracker(args.session, args.model, cost_tracker)
     client = LangChainLLMClient(config, reasoning_effort=args.effort,
                                 stage="m3_1_elevation", cost_tracker=cost)
     structured = client.with_structured_output(M31Response)
