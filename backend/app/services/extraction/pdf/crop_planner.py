@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import List
 
-from app.services.extraction.pdf._helpers import log_debug, log_section
+from app.services.extraction.pdf._helpers import log_debug, log_section, parallel_map
 from app.services.extraction.pdf.config import PDFExtractionConfig
 from app.services.extraction.pdf.llm_client import LangChainLLMClient
 from app.services.extraction.pdf.models import CropPlanDebug, PageAnalysis, RenderedPage
@@ -108,9 +108,8 @@ class PDFCropPlanner:
         structured_llm = self.llm.with_structured_output(CropPlanResponse)
         rendered_by_page_index = {rp.page_index: rp for rp in rendered_pages}
 
-        crop_plans: List[CropPlanDebug] = []
-
-        for page_analysis in selected_pages:
+        # One independent LLM call per page: run them in parallel, keep page order.
+        def plan_page(page_analysis: PageAnalysis) -> CropPlanDebug:
             rendered = rendered_by_page_index[page_analysis.page_index]
             prompt = build_crop_planning_prompt(page_analysis)
 
@@ -135,8 +134,6 @@ class PDFCropPlanner:
                 reason=response.reason,
                 warnings=response.warnings,
             )
-            crop_plans.append(plan)
-
             log_debug(
                 f"Crop plan page {plan.page_number}: contains_schedule={plan.contains_schedule}, "
                 f"readability={plan.readability}, can_extract_without_crop={plan.can_extract_without_crop}, "
@@ -145,5 +142,6 @@ class PDFCropPlanner:
             log_debug(f"  reason={plan.reason}")
             if plan.warnings:
                 log_debug(f"  warnings={plan.warnings}")
+            return plan
 
-        return crop_plans
+        return parallel_map(plan_page, selected_pages, self.config.llm_max_concurrency)

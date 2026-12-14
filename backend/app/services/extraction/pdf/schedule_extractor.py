@@ -9,7 +9,7 @@ import json
 from dataclasses import asdict
 from typing import Dict, List
 
-from app.services.extraction.pdf._helpers import log_debug, log_section
+from app.services.extraction.pdf._helpers import log_debug, log_section, parallel_map
 from app.services.extraction.pdf.config import PDFExtractionConfig
 from app.services.extraction.pdf.llm_client import LangChainLLMClient
 from app.services.extraction.pdf.models import (
@@ -173,28 +173,24 @@ class PDFScheduleExtractor:
         for crop in crop_renders:
             crops_by_page.setdefault(crop.page_number, []).append(crop)
 
-        results: List[LLMPageResult] = []
-
-        for page_analysis in selected_pages:
+        # One independent LLM call per page: run them in parallel, keep page order.
+        def extract_page(page_analysis: PageAnalysis) -> LLMPageResult:
             crop_plan = crop_plan_by_page.get(page_analysis.page_number)
 
             if crop_plan and not crop_plan.contains_schedule:
                 log_debug(
                     f"Skipping final extraction page {page_analysis.page_number}: crop planner says not schedule page."
                 )
-                results.append(
-                    LLMPageResult(
-                        page_number=page_analysis.page_number,
-                        contains_schedule=False,
-                        schedule_type=crop_plan.schedule_type,
-                        confidence=crop_plan.confidence,
-                        reason=f"Skipped by crop planner: {crop_plan.reason}",
-                        extracted_rows=[],
-                        warnings=crop_plan.warnings,
-                        raw_response=asdict(crop_plan),
-                    )
+                return LLMPageResult(
+                    page_number=page_analysis.page_number,
+                    contains_schedule=False,
+                    schedule_type=crop_plan.schedule_type,
+                    confidence=crop_plan.confidence,
+                    reason=f"Skipped by crop planner: {crop_plan.reason}",
+                    extracted_rows=[],
+                    warnings=crop_plan.warnings,
+                    raw_response=asdict(crop_plan),
                 )
-                continue
 
             rendered = rendered_by_page_index[page_analysis.page_index]
             page_crops = crops_by_page.get(page_analysis.page_number, [])
@@ -228,8 +224,6 @@ class PDFScheduleExtractor:
                 warnings=response.warnings,
                 raw_response=response.model_dump(),
             )
-            results.append(result)
-
             log_debug(
                 f"Extraction result page {result.page_number}: contains_schedule={result.contains_schedule}, "
                 f"schedule_type={result.schedule_type}, confidence={result.confidence}, "
@@ -238,5 +232,6 @@ class PDFScheduleExtractor:
             log_debug(f"  reason={result.reason}")
             if result.warnings:
                 log_debug(f"  warnings={result.warnings}")
+            return result
 
-        return results
+        return parallel_map(extract_page, selected_pages, self.config.llm_max_concurrency)

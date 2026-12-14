@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     # adds roughly 3-5 min of sequential LLM time and ~$0.05-0.13 per elevation.
     pdf_elevation_m3_enabled: bool = False
 
+    # Max concurrent LLM calls within one PDF extraction (crop planning,
+    # schedule extraction and elevation crop planning run one call per page
+    # in parallel, up to this many at once). 1 restores the sequential flow.
+    pdf_llm_max_concurrency: int = 8
+
     model_config = SettingsConfigDict(
         env_file=str(_ENV_FILE),
         env_file_encoding="utf-8",

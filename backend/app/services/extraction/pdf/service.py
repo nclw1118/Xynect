@@ -12,6 +12,7 @@ is unchanged.
 from __future__ import annotations
 
 import io
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Dict, List
 
@@ -23,7 +24,9 @@ from app.services.extraction.pdf._helpers import (
     log_section,
     normalize_for_matching,
     open_session_log,
+    parallel_map,
     preview_text,
+    submit_in_context,
 )
 from app.services.extraction.pdf.candidate_selector import PDFCandidateSelector
 from app.services.extraction.pdf.config import PDFExtractionConfig
@@ -112,6 +115,9 @@ class PDFExtractionService:
 
         doc = None
         cost_tracker: CostTracker | None = None
+        # Runs LLM work that nothing downstream waits on (project info) while
+        # the schedule stages proceed.
+        background = ThreadPoolExecutor(max_workers=1)
         try:
             log_section("PDF Extraction Service Started")
             log_debug(f"session_id={session_id}, file_type={file_type}")
@@ -232,18 +238,25 @@ class PDFExtractionService:
             progress.complete(STEP_PROJECT_INFO_SELECT)
 
             # ── Stage 1c: extract project information ─────────────────────────
+            # The project-info LLM call does not feed schedule extraction, so it
+            # runs on a background thread while stages 2-5 proceed; its result is
+            # collected after stage 5. Rendering stays on this thread (fitz
+            # documents are not thread-safe), as do progress updates (DB session).
             progress.start(STEP_PROJECT_INFO_EXTRACT)
             project_info_dict: Dict | None = None
             project_info_raw: Dict = {}
             project_info_rendered_pages: List = []
+            project_info_future = None
             if project_info_pages:
                 project_info_rendered_pages = renderer.render_selected_pages(
                     doc, project_info_pages, out_dir
                 )
-                project_info_dict, project_info_raw = pi_extractor.extract(
-                    project_info_pages, project_info_rendered_pages
+                project_info_future = submit_in_context(
+                    background, pi_extractor.extract,
+                    project_info_pages, project_info_rendered_pages,
                 )
-            progress.complete(STEP_PROJECT_INFO_EXTRACT)
+            else:
+                progress.complete(STEP_PROJECT_INFO_EXTRACT)
 
             # ── Stage 2: candidate selection ──────────────────────────────────
             progress.start(STEP_SELECT)
@@ -276,6 +289,10 @@ class PDFExtractionService:
             extractor = PDFScheduleExtractor(self.config, schedule_client)
             llm_results = extractor.extract(selected_pages, rendered_pages, crop_plans, crop_renders)
             progress.complete(STEP_EXTRACT)
+
+            if project_info_future is not None:
+                project_info_dict, project_info_raw = project_info_future.result()
+                progress.complete(STEP_PROJECT_INFO_EXTRACT)
 
             # ── Stage 6: normalize ────────────────────────────────────────────
             progress.start(STEP_NORMALIZE)
@@ -478,6 +495,8 @@ class PDFExtractionService:
             )
 
         finally:
+            # Let a background call finish first, so its cost is in the report.
+            background.shutdown(wait=True)
             # Persist the LLM cost report even on partial failure, so spend is
             # always accounted. Best-effort: write() never raises.
             if cost_tracker is not None:
@@ -620,13 +639,27 @@ class PDFExtractionService:
             planner = PDFElevationCropPlanner(self.config, llm_client)
             crop_renderer = PDFElevationCropRenderer(self.config, renderer)
 
-            for cand in candidates:
+            # One independent LLM call per elevation page: plan them in parallel
+            # (page order kept), then render the regions here, one page at a time.
+            def plan_candidate(cand):
                 rp = rp_by_index.get(cand.page_index)
                 pa = pa_by_index.get(cand.page_index)
                 if rp is None:
+                    return None
+                try:
+                    return planner.plan(cand, rp, pa.text if pa else "")
+                except Exception as exc:
+                    return exc
+
+            plans = parallel_map(plan_candidate, candidates, self.config.llm_max_concurrency)
+
+            for cand, plan in zip(candidates, plans):
+                rp = rp_by_index.get(cand.page_index)
+                if rp is None:
                     continue
                 try:
-                    plan = planner.plan(cand, rp, pa.text if pa else "")
+                    if isinstance(plan, Exception):
+                        raise plan
                     region_dicts, overlay_path = crop_renderer.render_page_regions(
                         doc, cand, plan.elevation_regions, out_dir
                     )

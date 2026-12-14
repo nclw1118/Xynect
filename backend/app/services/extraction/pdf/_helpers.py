@@ -119,3 +119,30 @@ def png_bytes_to_data_uri(png_bytes: bytes) -> str:
 def path_to_data_uri(path: str | Path) -> str:
     data = Path(path).read_bytes()
     return png_bytes_to_data_uri(data)
+
+
+# ── Concurrency ────────────────────────────────────────────────────────────────
+
+
+def parallel_map(fn, items, max_workers: int = 8) -> list:
+    """[fn(x) for x in items], run on up to max_workers threads, results in input order.
+
+    Each task runs in a copy of the caller's contextvars context, so log_debug
+    in a worker still reaches the caller's session log sinks (ThreadPoolExecutor
+    threads do not inherit contextvars on their own). The first exception is
+    re-raised, as a plain loop would. Use it only for independent LLM calls:
+    fitz documents and the progress reporter's DB session are not thread-safe.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    items = list(items)
+    if len(items) <= 1 or max_workers <= 1:
+        return [fn(x) for x in items]
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as ex:
+        futures = [ex.submit(contextvars.copy_context().run, fn, x) for x in items]
+        return [f.result() for f in futures]
+
+
+def submit_in_context(executor, fn, *args, **kwargs):
+    """executor.submit(fn, ...) in a copy of the caller's contextvars context (see parallel_map)."""
+    return executor.submit(contextvars.copy_context().run, fn, *args, **kwargs)

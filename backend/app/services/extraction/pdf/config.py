@@ -43,6 +43,9 @@ class PDFExtractionConfig:
     # M3 elevation extraction (opt-in; see settings.pdf_elevation_m3_enabled)
     elevation_m3_enabled: bool = False
 
+    # Max concurrent LLM calls per extraction (see settings.pdf_llm_max_concurrency)
+    llm_max_concurrency: int = 8
+
     @classmethod
     def from_settings(cls) -> "PDFExtractionConfig":
         from app.core.config import settings
@@ -68,4 +71,5 @@ class PDFExtractionConfig:
             schedule_extract_effort=settings.pdf_schedule_extract_reasoning_effort,
             elevation_crop_plan_effort=settings.pdf_elevation_crop_plan_reasoning_effort,
             elevation_m3_enabled=settings.pdf_elevation_m3_enabled,
+            llm_max_concurrency=settings.pdf_llm_max_concurrency,
         )
