@@ -32,6 +32,8 @@ def build_extraction_prompt(
     page_analysis: PageAnalysis,
     crop_plan: CropPlanDebug | None,
     crop_renders: List[CropRender],
+    scope: CropRender | None = None,
+    all_crop_labels: List[str] | None = None,
 ) -> str:
     native_text = page_analysis.text or ""
     max_native_chars = 60000
@@ -67,7 +69,20 @@ def build_extraction_prompt(
         for c in crop_renders
     ]
 
-    if crop_renders:
+    if scope is not None:
+        others = [lbl for lbl in (all_crop_labels or []) if lbl != scope.label]
+        image_instructions = (
+            "Image order:\n"
+            "1. The first image is the full page for context.\n"
+            f"2. The second image is a zoomed crop of ONE table on this page: \"{scope.label}\".\n\n"
+            "SCOPE — THIS CALL READS ONE TABLE ONLY:\n"
+            f"- Extract ONLY the rows of the table in the crop image (\"{scope.label}\").\n"
+            "- The other table(s) on this page are being extracted in separate calls"
+            + (f" ({'; '.join(others)})" if others else "")
+            + ". Do NOT include their rows, even though they are visible on the full page.\n"
+            "- You may still use the full page and the native text to cross-check this table's values against the drawings."
+        )
+    elif crop_renders:
         image_instructions = (
             "Image order:\n"
             "1. The first image is the full page for context.\n"
@@ -209,6 +224,12 @@ class PDFScheduleExtractor:
             rendered = rendered_by_page_index[page_analysis.page_index]
             page_crops = crops_by_page.get(page_analysis.page_number, [])
 
+            if len(page_crops) >= 2:
+                # Several tables on the page: one call per table crop, in parallel.
+                return self._extract_per_table(
+                    structured_llm, page_analysis, crop_plan, rendered, page_crops
+                )
+
             prompt = build_extraction_prompt(page_analysis, crop_plan, page_crops)
             image_uris = [rendered.data_uri] + [crop.data_uri for crop in page_crops]
 
@@ -250,3 +271,61 @@ class PDFScheduleExtractor:
             return result
 
         return parallel_map(extract_page, selected_pages, self.config.llm_max_concurrency)
+
+    def _extract_per_table(
+        self,
+        structured_llm,
+        page_analysis: PageAnalysis,
+        crop_plan: CropPlanDebug | None,
+        rendered: RenderedPage,
+        page_crops: List[CropRender],
+    ) -> LLMPageResult:
+        """One extraction call per table crop on the page, run in parallel; the
+        rows are concatenated (exact repeats across crops are removed later by
+        the row normalizer's dedupe)."""
+        labels = [c.label for c in page_crops]
+        log_debug(
+            f"Final extraction page {page_analysis.page_number}: {len(page_crops)} table crops, "
+            f"one call each in parallel: {labels}"
+        )
+
+        def one(crop: CropRender) -> ExtractionPageResponse:
+            prompt = build_extraction_prompt(
+                page_analysis, crop_plan, [crop], scope=crop, all_crop_labels=labels
+            )
+            compact: CompactExtractionPageResponse = self.llm.invoke_multimodal(
+                structured_llm=structured_llm,
+                prompt=prompt,
+                image_data_uris=[rendered.data_uri, crop.data_uri],
+                label=f"p{page_analysis.page_number} {crop.label}",
+            )
+            return expand_compact_response(compact)
+
+        responses = parallel_map(one, page_crops, self.config.llm_max_concurrency)
+
+        window_rows, door_rows, warnings = [], [], []
+        for crop, resp in zip(page_crops, responses):
+            window_rows += [row.model_dump() for row in resp.window_rows]
+            door_rows += [row.model_dump() for row in resp.door_rows]
+            warnings += [f"[{crop.label}] {w}" for w in resp.warnings]
+        relevant = [r for r in responses if r.page_classification.contains_schedule] or responses
+        classification = max(relevant, key=lambda r: r.page_classification.confidence).page_classification
+
+        result = LLMPageResult(
+            page_number=page_analysis.page_number,
+            contains_schedule=any(r.page_classification.contains_schedule for r in responses),
+            schedule_type=classification.schedule_type,
+            confidence=classification.confidence,
+            reason=classification.reason,
+            extracted_rows=window_rows,
+            extracted_door_rows=door_rows,
+            warnings=warnings,
+            raw_response={"per_table": [
+                {"label": c.label, "response": r.model_dump()} for c, r in zip(page_crops, responses)
+            ]},
+        )
+        log_debug(
+            f"Extraction result page {result.page_number} (per table): contains_schedule={result.contains_schedule}, "
+            f"window_rows={len(window_rows)}, door_rows={len(door_rows)}"
+        )
+        return result

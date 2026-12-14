@@ -53,14 +53,15 @@ Treat window schedules, door schedules, and combined window/door schedules as re
 Important:
 - Only propose crops if this page is actually relevant (a window and/or door schedule).
 - Do not crop irrelevant pages.
-- For a combined schedule, the crop should generously include both the window and door portions of the table.
+- For a single combined window/door table, the crop should generously include both the window and door portions of that table.
 - Do not extract schedule rows here. This is only crop planning.
 - Use normalized coordinates [x0, y0, x1, y1].
 - x0/y0 are top-left; x1/y1 are bottom-right.
 - Coordinates must be between 0 and 1.
 - The crop should generously include the whole schedule table, including headers and all rows.
 - If uncertain, make the crop slightly larger, not smaller.
-- Prefer one crop around the main table. Use multiple crops only if the schedule is split into separated regions.
+- Propose ONE CROP PER SEPARATE SCHEDULE TABLE: if the page has several distinct tables (e.g. a WINDOW SCHEDULE, an EXTERIOR DOOR SCHEDULE and an INTERIOR DOOR SCHEDULE), give each table its own crop, labeled with that table's title, so the tables can be read in parallel. A single table gets a single crop; a table split into separated regions gets one crop per region.
+- When a page has two or more separate schedule tables, propose the per-table crops even if the full page is readable (set needs_crop=true).
 - If the full page is clear enough, set can_extract_without_crop=true, needs_crop=false, crop_regions=[].
 - If the page is not relevant, set contains_schedule=false, needs_crop=false, crop_regions=[].
 
